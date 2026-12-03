@@ -37,11 +37,17 @@ mode. On a bare-metal host that is `nbdssl`. Inside a guest it is
    skipped). If every unit is taken, a PVSCSI controller is added.
    Read-only opens use `independent_nonpersistent` (redo log, source
    stays clean). Writable opens use `persistent`.
-4. Rescan SCSI hosts and wait for the device. Matching prefers sysfs
-   `bus:0:unit:0`, then `*:0:unit:0` when `unit != 0`.
+4. Rescan SCSI hosts and wait for a block device that was not present
+   before the attach. Matching prefers sysfs `bus:0:unit:0`, then
+   `*:0:unit:0` when `unit != 0`. Unit 0 is not matched across hosts.
+   A new PVSCSI controller starts at unit 0, and so does the proxy
+   boot disk.
 5. `close` detaches with `Operation.remove` and **no** `fileOperation`.
-   The source VMDK must not be deleted. Leftover attachments of the
-   same backing are detached before a new open.
+   The source VMDK must not be deleted. The guest deletes only the
+   block device opened for this attach. Unit numbers repeat on every
+   controller, so deleting every disk with that unit would remove the
+   boot disk once the first controller is full. Leftover attachments
+   of the same backing are detached before a new open.
 
 Opens and closes on this guest are serialized. vSphere runs one
 `ReconfigureVM` task per proxy and answers a second one with

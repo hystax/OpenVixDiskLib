@@ -15,7 +15,7 @@ from openvixdisklib.hotadd import (
     AttachPlan,
     HotAddDisk,
     _byteswap_uuid,
-    _offline_scsi_unit,
+    _offline_block_device,
     build_attach_spec,
     build_detach_spec,
     find_scsi_block_device,
@@ -189,15 +189,45 @@ class TestScsiSysfs:
         monkeypatch.setattr("openvixdisklib.hotadd.SCSI_DEVICE_DIR", str(tmp_path))
         assert find_scsi_block_device(0, 1) == "/dev/sdb"
 
-    def test_offline_scsi_unit_writes_delete(
+    def test_offline_block_device_writes_delete(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Linux keeps the LUN until sysfs delete is written."""
         device = tmp_path / "2:0:1:0"
         (device / "block" / "sdb").mkdir(parents=True)
         monkeypatch.setattr("openvixdisklib.hotadd.SCSI_DEVICE_DIR", str(tmp_path))
-        _offline_scsi_unit(1)
+        _offline_block_device("/dev/sdb")
         assert (device / "delete").read_text(encoding="ascii") == "1\n"
+
+    def test_offline_unit_zero_does_not_delete_boot_disk(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Closing a second controller's unit 0 must not delete sda."""
+        boot = tmp_path / "0:0:0:0"
+        added = tmp_path / "2:0:0:0"
+        (boot / "block" / "sda").mkdir(parents=True)
+        (added / "block" / "sdp").mkdir(parents=True)
+        monkeypatch.setattr("openvixdisklib.hotadd.SCSI_DEVICE_DIR", str(tmp_path))
+        _offline_block_device("/dev/sdp")
+        assert (added / "delete").read_text(encoding="ascii") == "1\n"
+        assert not (boot / "delete").exists()
+
+    def test_unit_zero_does_not_match_boot_disk(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unit 0 on a new bus is not the proxy boot disk."""
+        (tmp_path / "0:0:0:0" / "block" / "sda").mkdir(parents=True)
+        monkeypatch.setattr("openvixdisklib.hotadd.SCSI_DEVICE_DIR", str(tmp_path))
+        assert find_scsi_block_device(1, 0, before={"/dev/sda"}) is None
+
+    def test_unit_zero_matches_the_disk_that_appeared(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The HotAdded unit 0 is the block device that showed up."""
+        (tmp_path / "0:0:0:0" / "block" / "sda").mkdir(parents=True)
+        (tmp_path / "2:0:0:0" / "block" / "sdp").mkdir(parents=True)
+        monkeypatch.setattr("openvixdisklib.hotadd.SCSI_DEVICE_DIR", str(tmp_path))
+        assert find_scsi_block_device(1, 0, before={"/dev/sda"}) == "/dev/sdp"
 
     def test_wait_scsi_device_gone_returns_when_sysfs_empty(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -205,7 +235,7 @@ class TestScsiSysfs:
         """Close succeeds after the SCSI sysfs node disappears."""
         monkeypatch.setattr("openvixdisklib.hotadd.SCSI_DEVICE_DIR", str(tmp_path))
         monkeypatch.setattr("openvixdisklib.hotadd.DEVICE_POLL_S", 0.01)
-        wait_scsi_device_gone(0, 1, timeout_s=1)
+        wait_scsi_device_gone("/dev/sdb", timeout_s=1)
 
     def test_wait_scsi_device_gone_times_out(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -215,7 +245,7 @@ class TestScsiSysfs:
         monkeypatch.setattr("openvixdisklib.hotadd.SCSI_DEVICE_DIR", str(tmp_path))
         monkeypatch.setattr("openvixdisklib.hotadd.DEVICE_POLL_S", 0.01)
         with pytest.raises(TimeoutError, match="still present"):
-            wait_scsi_device_gone(0, 1, timeout_s=0.05)
+            wait_scsi_device_gone("/dev/sdb", timeout_s=0.05)
 
 
 class TestHotAddDiskIO:
