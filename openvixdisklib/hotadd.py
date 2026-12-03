@@ -684,31 +684,45 @@ def list_scsi_block_devices() -> set[str]:
     return found
 
 
+def _dev_paths(block_dirs: Iterable[str]) -> list[str]:
+    paths: list[str] = []
+    for block_dir in block_dirs:
+        paths.extend(f"/dev/{name}" for name in _block_names(block_dir))
+    return paths
+
+
+def _new_dev_paths(paths: list[str], before: set[str] | None) -> list[str]:
+    if before is None:
+        return paths
+    return [path for path in paths if path not in before]
+
+
 def find_scsi_block_device(
     bus: int, unit: int, before: set[str] | None = None
 ) -> str | None:
     """Return ``/dev/sdX`` for the HotAdded SCSI disk, if present.
 
     Linux SCSI host numbers often do not match VMware bus numbers.
-    Matching uses ``/sys/bus/scsi/devices/<host>:0:<unit>:0/block``.
+    Matching prefers a device that was not in ``before``. An exact
+    ``bus:0:unit:0`` hit wins. A wildcard host match is used only when
+    ``unit != 0``. Unit 0 on a newly added controller is also the proxy
+    boot disk's unit; binding the open to that disk reads the root
+    device and then deletes it on close.
     """
-    exact = _scsi_sysfs(bus, unit)
-    names = _block_names(exact)
-    if names:
-        return f"/dev/{names[0]}"
-    matches = _scsi_block_dirs(unit)
-    candidates: list[str] = []
-    for block_dir in matches:
-        candidates.extend(f"/dev/{name}" for name in _block_names(block_dir))
+    exact = _new_dev_paths(_dev_paths([_scsi_sysfs(bus, unit)]), before)
+    if exact:
+        return exact[0]
+    # Unit 0 is shared with the boot disk. Do not pick "the" unit 0 on
+    # some other host. A device that appeared after the attach is the
+    # HotAdded LUN; the boot disk was already in ``before``.
+    if unit != 0:
+        wildcard = _new_dev_paths(_dev_paths(_scsi_block_dirs(unit)), before)
+        if len(wildcard) == 1:
+            return wildcard[0]
     if before is not None:
-        new = [path for path in candidates if path not in before]
-        if len(new) == 1:
-            return new[0]
         appeared = list_scsi_block_devices() - before
         if len(appeared) == 1:
             return appeared.pop()
-    if len(candidates) == 1:
-        return candidates[0]
     return None
 
 
@@ -745,30 +759,67 @@ def wait_for_scsi_device(
     )
 
 
-def _offline_scsi_unit(unit: int) -> None:
-    """Ask Linux to drop SCSI devices with target ``unit``."""
-    for block_dir in _scsi_block_dirs(unit):
-        delete_path = os.path.join(os.path.dirname(block_dir), "delete")
-        try:
-            with open(delete_path, "w", encoding="ascii") as handle:
-                handle.write("1\n")
-        except OSError:
-            continue
+def _scsi_hctl(dev_path: str) -> str | None:
+    """Return ``host:channel:target:lun`` for the whole disk ``dev_path``."""
+    name = os.path.basename(dev_path)
+    if not name or name in {".", ".."}:
+        return None
+    sysfs_device = os.path.join("/sys/class/block", name, "device")
+    if os.path.exists(sysfs_device):
+        hctl = os.path.basename(os.path.realpath(sysfs_device))
+        if hctl.count(":") == 3:
+            return hctl
+    try:
+        entries = os.listdir(SCSI_DEVICE_DIR)
+    except OSError:
+        return None
+    for entry in entries:
+        block = os.path.join(SCSI_DEVICE_DIR, entry, "block", name)
+        if os.path.isdir(block):
+            return entry
+    return None
 
 
-def wait_scsi_device_gone(
-    bus: int, unit: int, timeout_s: float = DEVICE_WAIT_S
-) -> None:
-    """Wait until the SCSI device sysfs node disappears after detach."""
-    del bus
-    _offline_scsi_unit(unit)
+def _offline_block_device(dev_path: str) -> None:
+    """Ask Linux to drop the single SCSI disk ``dev_path``."""
+    hctl = _scsi_hctl(dev_path)
+    if hctl is None:
+        return
+    delete_path = os.path.join(SCSI_DEVICE_DIR, hctl, "delete")
+    try:
+        with open(delete_path, "w", encoding="ascii") as handle:
+            handle.write("1\n")
+    except OSError:
+        LOG.warning("could not delete SCSI device %s (%s)", dev_path, hctl)
+
+
+def wait_scsi_device_gone(dev_path: str, timeout_s: float = DEVICE_WAIT_S) -> None:
+    """Wait until ``dev_path`` disappears after detach.
+
+    Only this block device is deleted. Each SCSI controller has its own
+    unit 0, and the proxy boot disk uses the first one. Deleting every
+    device with the HotAdd unit removes the root disk once a second
+    controller is in use (15 HotAdded disks beside a single boot disk).
+    """
+    _offline_block_device(dev_path)
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if not _scsi_block_dirs(unit):
+        if _scsi_hctl(dev_path) is None:
             return
-        _offline_scsi_unit(unit)
+        _offline_block_device(dev_path)
         time.sleep(DEVICE_POLL_S)
-    raise TimeoutError(f"HotAdded disk still present at SCSI unit {unit}")
+    raise TimeoutError(f"HotAdded disk still present at {dev_path}")
+
+
+def _drop_guest_device(dev_path: str, preexisting: Iterable[str]) -> None:
+    """Delete ``dev_path`` unless it was already in the guest."""
+    if dev_path in preexisting:
+        LOG.error(
+            "refusing to offline %s: it was present before this HotAdd",
+            dev_path,
+        )
+        return
+    wait_scsi_device_gone(dev_path)
 
 
 def _pread_all(fd: int, size: int, offset: int) -> bytes:
@@ -918,6 +969,7 @@ class _OpenedHotAdd:
     bus_number: int
     unit_number: int
     device: vim.vm.device.VirtualDisk
+    preexisting: set[str]
 
 
 def _reload_proxy(proxy: vim.VirtualMachine) -> None:
@@ -965,6 +1017,7 @@ def _hotadd_attach_once(
         read_only,
     )
     attached: vim.vm.device.VirtualDisk | None = None
+    dev_path: str | None = None
     before = list_scsi_block_devices()
     try:
         _reconfigure(proxy, plan.spec)
@@ -982,19 +1035,27 @@ def _hotadd_attach_once(
             bus = int(controller.busNumber)
             unit = int(attached.unitNumber)
         dev_path = wait_for_scsi_device(bus, unit, before=before)
+        if dev_path in before:
+            raise RuntimeError(
+                f"HotAdd resolved {disk_path} to pre-existing device {dev_path}"
+            )
         flags = os.O_RDONLY if read_only else os.O_RDWR
         fd = os.open(dev_path, flags)
     except _ReconfigureBusy:
         raise
     except Exception:
+        if dev_path is None:
+            appeared = list_scsi_block_devices() - before
+            if len(appeared) == 1:
+                dev_path = appeared.pop()
         victim = attached
         if victim is None:
             leftovers = _disks_with_backing(proxy.config.hardware.device, disk_path)
             victim = leftovers[0] if leftovers else None
         if victim is not None:
-            _detach_best_effort(proxy, victim)
+            _detach_best_effort(proxy, victim, dev_path, before)
         raise
-    if attached is None:
+    if attached is None or dev_path is None:
         raise RuntimeError(f"HotAdd did not attach {disk_path}")
     return _OpenedHotAdd(
         fd=fd,
@@ -1002,6 +1063,7 @@ def _hotadd_attach_once(
         bus_number=bus,
         unit_number=unit,
         device=attached,
+        preexisting=before,
     )
 
 
@@ -1102,7 +1164,7 @@ def open_disk(
             try:
                 _detach_device(proxy, opened.device)
             finally:
-                wait_scsi_device_gone(opened.bus_number, opened.unit_number)
+                _drop_guest_device(opened.dev_path, opened.preexisting)
 
     size = _capacity_bytes(opened.fd)
     info = DiskInfo(
@@ -1120,14 +1182,19 @@ def open_disk(
 
 
 def _detach_best_effort(
-    vm: vim.VirtualMachine, device: vim.vm.device.VirtualDisk
+    vm: vim.VirtualMachine,
+    device: vim.vm.device.VirtualDisk,
+    dev_path: str | None,
+    preexisting: Iterable[str],
 ) -> None:
-    """Detach ``device`` after a failed open; log and ignore errors."""
+    """Detach ``device`` after a failed open; log and ignore errors.
+
+    The guest node is removed only when ``dev_path`` names a disk this
+    open added. A path that was already in the guest is left alone.
+    """
     try:
         _detach_device(vm, device)
-        unit = device.unitNumber
-        if unit is not None:
-            _offline_scsi_unit(int(unit))
-            wait_scsi_device_gone(0, int(unit))
+        if dev_path:
+            _drop_guest_device(dev_path, preexisting)
     except Exception:
         LOG.exception("HotAdd cleanup after failed open")
