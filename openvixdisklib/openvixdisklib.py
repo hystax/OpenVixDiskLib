@@ -20,6 +20,7 @@ import contextlib
 import ctypes
 import logging
 import os
+import threading
 from collections.abc import Iterator
 
 from pyVim.connect import Disconnect
@@ -28,6 +29,9 @@ from pyVmomi import vim
 from openvixdisklib import hotadd, nfc_auth, nfc_open
 
 ReadResult = nfc_open.ReadResult
+# VDDK's VcSdkClient ConnKeepAliveTimer period. The SOAP stub pings
+# more often; this is the timer on the ConnectEx session itself.
+VIM_KEEPALIVE_S = 60.0
 ReadFragment = nfc_open.ReadFragment
 DiskInfo = nfc_open.DiskInfo
 DiskGeometry = nfc_open.DiskGeometry
@@ -120,6 +124,65 @@ def _select_transport(transport_modes: str | None) -> str:
     )
 
 
+class _VimSessionKeepAlive:
+    """Ping a ConnectEx VIM session while disk I/O is in progress.
+
+    NBD, NBDSSL, and HotAdd all leave this SOAP session idle during the
+    copy. VDDK's ``ConnKeepAliveTimer`` covers those transports from the
+    login, not from one disk. ``lock`` is the connection's VIM lock so
+    ``CurrentTime`` does not overlap a ticket or a HotAdd reconfigure.
+    """
+
+    def __init__(self, si: vim.ServiceInstance, lock: threading.RLock) -> None:
+        self._si = si
+        self._lock = lock
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="openvixdisklib-vim-keepalive",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        """Start the ping thread."""
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the ping thread and wait until it has left ``CurrentTime``.
+
+        Safe when ``start`` never ran, when the ping already stopped
+        itself after a failed call, and when ``stop`` runs again.
+        """
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=60)
+            if self._thread.is_alive():
+                LOG.warning(
+                    "VIM session keepalive was still inside CurrentTime at logout"
+                )
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if self._stop.wait(VIM_KEEPALIVE_S):
+                return
+            # Timed acquire so a detach that holds the lock cannot pin
+            # this thread across logout. ``stop`` only joins; it does
+            # not take the lock.
+            if not self._lock.acquire(timeout=1):
+                continue
+            try:
+                if self._stop.is_set():
+                    return
+                try:
+                    self._si.CurrentTime()
+                except Exception as exc:
+                    LOG.warning("VIM session keepalive failed; stopping: %s", exc)
+                    self._stop.set()
+                    return
+            finally:
+                self._lock.release()
+
+
 class _Connection:
     """VIM session plus the VM moref needed to issue an NFC ticket at Open."""
 
@@ -140,6 +203,8 @@ class _Connection:
         self.allow_untrusted = allow_untrusted
         self.read_only = read_only
         self.transport_mode = transport_mode
+        self._vim_lock = threading.RLock()
+        self._keepalive = _VimSessionKeepAlive(si, self._vim_lock)
 
 
 class _DiskHandle:
@@ -149,11 +214,13 @@ class _DiskHandle:
         self,
         disk: nfc_open.NfcDisk | nfc_open.FssrvrDisk | hotadd.HotAddDisk,
         transport_mode: str,
+        vim_lock: threading.RLock,
         authd_sock=None,
     ) -> None:
         self.disk = disk
         self.authd_sock = authd_sock
         self.transport_mode = transport_mode
+        self._vim_lock = vim_lock
 
 
 class VixDiskLibHandle:
@@ -228,7 +295,10 @@ class VixDiskLibHandle:
         The NFC ticket and authd handshake are deferred to ``open``, as in
         VDDK. Writable opens use ``NfcRandomAccessOpenDisk``; read-only
         opens use ``NfcGetVmFiles``. ``snapshot_ref`` is accepted for API
-        compatibility and is not sent on the ticket SOAP call.
+        compatibility and is not sent on the ticket SOAP call. A
+        ``CurrentTime`` ping every 60 seconds keeps this VIM session
+        alive for NBD, NBDSSL, and HotAdd, matching VDDK's
+        ``ConnKeepAliveTimer``.
 
         Args:
             server_name: vCenter or ESXi hostname/IP.
@@ -283,6 +353,7 @@ class VixDiskLibHandle:
             transport_mode,
         )
         try:
+            conn._keepalive.start()
             yield conn
         finally:
             self.disconnect(conn)
@@ -340,14 +411,15 @@ class VixDiskLibHandle:
                 raise NotImplementedError(
                     "NBD compression open flags are not supported with hotadd"
                 )
-            disk = hotadd.open_disk(
-                conn.si,
-                vm,
-                disk_path,
-                snapshot_ref=conn.snapshot_ref,
-                read_only=read_only,
-            )
-            handle = _DiskHandle(disk, conn.transport_mode)
+            with conn._vim_lock:
+                disk = hotadd.open_disk(
+                    conn.si,
+                    vm,
+                    disk_path,
+                    snapshot_ref=conn.snapshot_ref,
+                    read_only=read_only,
+                )
+            handle = _DiskHandle(disk, conn.transport_mode, conn._vim_lock)
             try:
                 yield handle
             finally:
@@ -356,9 +428,16 @@ class VixDiskLibHandle:
 
         nfc_ssl = conn.transport_mode == "nbdssl"
         fallback_host = conn.si._stub.host.rsplit(":", 1)[0]
-        ticket = nfc_auth.get_nfc_ticket(
-            conn.si, vm, read_only=read_only, disk_path=None if read_only else disk_path
-        )
+        with conn._vim_lock:
+            ticket = nfc_auth.get_nfc_ticket(
+                conn.si,
+                vm,
+                read_only=read_only,
+                disk_path=None if read_only else disk_path,
+            )
+            server_nfc_version = nfc_auth.server_nfc_lib_version(
+                conn.si, vm.runtime.host
+            )
         authd_sock = nfc_auth.connect_authd(
             ticket,
             allow_untrusted=conn.allow_untrusted,
@@ -379,15 +458,15 @@ class VixDiskLibHandle:
                     if nfc_version is not None
                     else nfc_open.NFC_PROTOCOL_VERSION
                 ),
-                server_nfc_version=nfc_auth.server_nfc_lib_version(
-                    conn.si, vm.runtime.host
-                ),
+                server_nfc_version=server_nfc_version,
                 server_hostname=ticket.host or fallback_host,
             )
         except Exception:
             authd_sock.close()
             raise
-        handle = _DiskHandle(nfc_disk, conn.transport_mode, authd_sock)
+        handle = _DiskHandle(
+            nfc_disk, conn.transport_mode, conn._vim_lock, authd_sock
+        )
         try:
             yield handle
         finally:
@@ -501,7 +580,11 @@ class VixDiskLibHandle:
         """
         LOG.debug("Closing VixDiskLib disk handle: %s", disk_handle)
         try:
-            disk_handle.disk.close()
+            # HotAdd detach is another SOAP call on this session. NBD
+            # close only shuts the NFC socket; the lock is still held
+            # so a keepalive ping cannot overlap the detach.
+            with disk_handle._vim_lock:
+                disk_handle.disk.close()
         finally:
             if disk_handle.authd_sock is not None:
                 try:
@@ -516,7 +599,10 @@ class VixDiskLibHandle:
             conn: Connection from ``connect``.
         """
         LOG.debug("Disconnecting VixDiskLib")
-        Disconnect(conn.si)
+        try:
+            conn._keepalive.stop()
+        finally:
+            Disconnect(conn.si)
 
     def exit(self) -> None:
         """No-op; there is no native VDDK library to tear down."""

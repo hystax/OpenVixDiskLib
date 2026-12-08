@@ -59,6 +59,13 @@ pick the same unit. A conflicting task is waited out and the SCSI spec
 is built again. Reads and writes after a successful open stay
 concurrent.
 
+The copy itself does not call vCenter. The ConnectEx VIM session is
+kept awake by the same `CurrentTime` timer used for NBD and NBDSSL
+(every 60 seconds, for the life of the connection). Without it, a
+vCenter idle timeout makes the detach `ReconfigVM` fail with
+`NotAuthenticated` and leaves the source disk attached to the proxy.
+Snapshot removal then cannot consolidate the redo log.
+
 Never HotAdd the proxy's own boot disk. Never use “newest `sdX`” as the
 only match when a unique SCSI address exists.
 

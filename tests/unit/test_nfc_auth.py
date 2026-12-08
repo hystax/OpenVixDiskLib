@@ -6,7 +6,7 @@
 from unittest import mock
 
 import pytest
-from pyVmomi import vim
+from pyVmomi import vim, vmodl
 
 from openvixdisklib import nfc_auth
 
@@ -91,3 +91,44 @@ class TestQueryChangedDiskAreas:
             snapshot=snapshot, deviceKey=2000, startOffset=1024, changeId="*"
         )
         assert result.changed_areas == ()
+
+
+class TestServerNfcLibVersion:
+    def test_reported_versions_pass_through(self) -> None:
+        """ESXi 8, 7, 6.7, and 6.5 answers are returned unchanged."""
+        si = mock.Mock()
+        host = mock.Mock()
+        with mock.patch.object(nfc_auth, "nfc_service") as nfc:
+            for reported in (11, 7, 2, 0):
+                nfc.return_value.GetServerNfcLibVersion.return_value = reported
+                assert nfc_auth.server_nfc_lib_version(si, host) == reported
+
+    def test_not_supported_skips_plaintext_without_forcing_fssrvr(self) -> None:
+        """vCenter NotSupported is version 0, the same skip used for ESXi 6.5.
+
+        The caller still reads the session-params flag, so an ESXi 6.7
+        host behind that fault stays on AIO.
+        """
+        si = mock.Mock()
+        host = mock.Mock()
+        with mock.patch.object(nfc_auth, "nfc_service") as nfc:
+            nfc.return_value.GetServerNfcLibVersion.side_effect = (
+                vmodl.fault.NotSupported()
+            )
+            assert nfc_auth.server_nfc_lib_version(si, host) == 0
+
+    def test_missing_method_is_version_0_and_other_failures_stay_unknown(self) -> None:
+        """ESXi 6.0 has no method. Any other fault keeps the ESXi 8 handshake."""
+        si = mock.Mock()
+        host = mock.Mock()
+        missing = vmodl.fault.InvalidRequest()
+        missing.msg = "unknown type: NfcGetServerNfcLibVersion"
+        other = vmodl.fault.InvalidRequest()
+        other.msg = "A specified parameter was not correct: hostForAccess"
+        with mock.patch.object(nfc_auth, "nfc_service") as nfc:
+            nfc.return_value.GetServerNfcLibVersion.side_effect = missing
+            assert nfc_auth.server_nfc_lib_version(si, host) == 0
+            nfc.return_value.GetServerNfcLibVersion.side_effect = other
+            assert nfc_auth.server_nfc_lib_version(si, host) is None
+            nfc.return_value.GetServerNfcLibVersion.side_effect = RuntimeError("down")
+            assert nfc_auth.server_nfc_lib_version(si, host) is None

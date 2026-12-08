@@ -21,8 +21,7 @@ import os
 import struct
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from pyVmomi import vim
@@ -412,8 +411,7 @@ def _release_hotadd_flock(fd: int) -> None:
         os.close(fd)
 
 
-@contextmanager
-def _proxy_reconfigure_lock(vm: vim.VirtualMachine) -> Iterator[None]:
+class _ProxyReconfigureLock:
     """Serialize HotAdd ReconfigVM for this guest.
 
     Planning and the vSphere task both run under the lock, so two
@@ -421,23 +419,48 @@ def _proxy_reconfigure_lock(vm: vim.VirtualMachine) -> Iterator[None]:
     re-enter to detach a leftover disk. Other processes on this proxy
     share the flock. ``vm`` is the proxy being reconfigured; HotAdd
     always targets this guest, so one lock covers it.
+
+    This is a class, not a ``contextlib`` generator. pyVmomi fault
+    objects reject assignment to ``__traceback__``, and a generator
+    context manager does that assignment when a vSphere fault leaves
+    the ``with`` block. The original fault is then replaced by
+    ``AttributeError: __traceback__``.
     """
-    del vm
-    _THREAD_LOCK.acquire()
-    depth = _LOCK_DEPTH.depth
-    fd: int | None = None
-    try:
-        if depth == 0:
-            fd = _acquire_hotadd_flock()
-        _LOCK_DEPTH.depth = depth + 1
+
+    def __init__(self, vm: vim.VirtualMachine) -> None:
+        del vm
+        self._depth = 0
+        self._fd: int | None = None
+
+    def __enter__(self) -> None:
+        """Acquire the in-process lock and, on the outer entry, the flock."""
+        _THREAD_LOCK.acquire()
+        self._depth = _LOCK_DEPTH.depth
         try:
-            yield
+            if self._depth == 0:
+                self._fd = _acquire_hotadd_flock()
+            _LOCK_DEPTH.depth = self._depth + 1
+        except BaseException:
+            if self._fd is not None:
+                _release_hotadd_flock(self._fd)
+            _THREAD_LOCK.release()
+            raise
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        """Release the lock. Never swallows the exception from the block."""
+        del exc_type, exc, tb
+        try:
+            _LOCK_DEPTH.depth = self._depth
         finally:
-            _LOCK_DEPTH.depth = depth
-    finally:
-        if fd is not None:
-            _release_hotadd_flock(fd)
-        _THREAD_LOCK.release()
+            if self._fd is not None:
+                _release_hotadd_flock(self._fd)
+            _THREAD_LOCK.release()
+        return False
+
+
+def _proxy_reconfigure_lock(vm: vim.VirtualMachine) -> _ProxyReconfigureLock:
+    """Return the lock used around one proxy ReconfigVM."""
+    return _ProxyReconfigureLock(vm)
 
 
 def _wait_for_task(task: vim.Task) -> object:
