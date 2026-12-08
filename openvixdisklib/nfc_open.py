@@ -898,6 +898,12 @@ def _handshake(
         )
     _send_nfc_msg(sock, NFC_MSG_SESSION_PARAMS)
     reply_type, reply_body = _recv_nfc_msg(sock)
+    if reply_type == NFC_MSG_SESSION_COMPLETE:
+        raise NfcProtocolError(
+            "server closed the NFC session during handshake "
+            f"(reply {reply_type}). This ESXi build rejects the "
+            "ESXi 8 PlainText handshake; TCP/902 was reached"
+        )
     if reply_type != NFC_MSG_SESSION_PARAMS_REPLY:
         raise NfcProtocolError(
             f"expected session-params reply {NFC_MSG_SESSION_PARAMS_REPLY}, "

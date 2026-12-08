@@ -4,6 +4,7 @@
 """Unit tests for the OPEN_FILE reply parsing in ``nfc_open``."""
 
 import struct
+from unittest import mock
 
 import pytest
 
@@ -228,3 +229,163 @@ class TestParseOpenReply:
         """A reply shorter than the physGeo fields is rejected."""
         with pytest.raises(nfc_open.NfcProtocolError, match="too short"):
             nfc_open._parse_open_reply(bytes(40))
+
+
+def _frame(msg_type: int, body: bytes = b"") -> bytes:
+    return (struct.pack("<I", msg_type) + body).ljust(nfc_open.NFC_MSG_SIZE, b"\x00")
+
+
+def _session_params_reply(version_flag: int) -> bytes:
+    body = bytearray(16)
+    body[nfc_open.NFC_SESSION_VERSION_FLAG] = version_flag
+    return _frame(nfc_open.NFC_MSG_SESSION_PARAMS_REPLY, bytes(body))
+
+
+def _sent_messages(sent: list[bytes]) -> list[int | bytes]:
+    messages: list[int | bytes] = []
+    for blob in sent:
+        if len(blob) == nfc_open.NFC_MSG_SIZE:
+            messages.append(struct.unpack_from("<I", blob)[0])
+        else:
+            messages.append(blob)
+    return messages
+
+
+class TestHandshakeByEsxiVersion:
+    """Library version selects PlainText only. The wire version selects the rest."""
+
+    @pytest.mark.parametrize(
+        ("library_version", "wire_version", "expected"),
+        [
+            (
+                11,
+                11,
+                [
+                    nfc_open.NFC_MSG_HANDSHAKE,
+                    nfc_open.NFC_MSG_SESSION_PARAMS,
+                    nfc_open.NFC_MSG_VERSION,
+                    nfc_open.NFC_MSG_CONNECTION_DATA,
+                    b"vddk",
+                    b"nbdmode",
+                    nfc_open.NFC_MSG_SESSION_FEATURES,
+                    nfc_open.NFC_MSG_AIO_SESSION_OPEN,
+                ],
+            ),
+            (
+                None,
+                11,
+                [
+                    nfc_open.NFC_MSG_HANDSHAKE,
+                    nfc_open.NFC_MSG_SESSION_PARAMS,
+                    nfc_open.NFC_MSG_VERSION,
+                    nfc_open.NFC_MSG_CONNECTION_DATA,
+                    b"vddk",
+                    b"nbdmode",
+                    nfc_open.NFC_MSG_SESSION_FEATURES,
+                    nfc_open.NFC_MSG_AIO_SESSION_OPEN,
+                ],
+            ),
+            (
+                7,
+                7,
+                [
+                    nfc_open.NFC_MSG_SESSION_PARAMS,
+                    nfc_open.NFC_MSG_VERSION,
+                    nfc_open.NFC_MSG_CONNECTION_DATA,
+                    b"vddk",
+                    b"nbdmode",
+                    nfc_open.NFC_MSG_SESSION_FEATURES,
+                    nfc_open.NFC_MSG_AIO_SESSION_OPEN,
+                ],
+            ),
+            (
+                2,
+                2,
+                [
+                    nfc_open.NFC_MSG_SESSION_PARAMS,
+                    nfc_open.NFC_MSG_VERSION,
+                    nfc_open.NFC_MSG_AIO_SESSION_OPEN,
+                ],
+            ),
+            (
+                0,
+                2,
+                [
+                    nfc_open.NFC_MSG_SESSION_PARAMS,
+                    nfc_open.NFC_MSG_VERSION,
+                    nfc_open.NFC_MSG_AIO_SESSION_OPEN,
+                ],
+            ),
+            (
+                0,
+                0,
+                [
+                    nfc_open.NFC_MSG_SESSION_PARAMS,
+                    nfc_open.NFC_MSG_VERSION,
+                    nfc_open.NFC_MSG_AIO_SESSION_OPEN,
+                ],
+            ),
+        ],
+    )
+    def test_classic_messages_follow_the_host(
+        self,
+        library_version: int | None,
+        wire_version: int,
+        expected: list[int | bytes],
+    ) -> None:
+        """Each ESXi generation sends only the messages that generation accepts.
+
+        11 and ``None`` are ESXi 8 (and an unknown query failure). 7 is
+        ESXi 7. 2 is ESXi 6.7 asked directly. Library 0 with wire
+        version 2 is ESXi 6.7 behind a vCenter that answered
+        ``NotSupported``. Library 0 with wire version 0 is ESXi 6.5.
+        """
+        sock = _FakeSocket(
+            replies=_session_params_reply(1)
+            + _frame(nfc_open.NFC_MSG_VERSION, struct.pack("<I", wire_version))
+            + _frame(nfc_open.NFC_MSG_AIO_SESSION_OPEN)
+        )
+        negotiated = nfc_open._handshake(
+            sock, "vddk", "nbdmode", nfc_open.NFC_PROTOCOL_VERSION, library_version
+        )
+        assert negotiated == wire_version
+        assert _sent_messages(sock.sent) == expected
+
+    def test_esxi_6_0_skips_plaintext_and_uses_fssrvr(self) -> None:
+        """ESXi 6.0 clears the version flag and never opens an AIO session."""
+        sock = _FakeSocket(replies=_session_params_reply(0))
+        negotiated = nfc_open._handshake(
+            sock, "vddk", "nbdmode", nfc_open.NFC_PROTOCOL_VERSION, 0
+        )
+        assert negotiated == nfc_open.NFC_FSSRVR_VERSION
+        assert _sent_messages(sock.sent) == [nfc_open.NFC_MSG_SESSION_PARAMS]
+
+    def test_plaintext_session_complete_names_the_rejected_handshake(self) -> None:
+        """A type-4 reply after PlainText is the pre-8 close, not a 902 failure."""
+        sock = _FakeSocket(replies=_frame(nfc_open.NFC_MSG_SESSION_COMPLETE))
+        with pytest.raises(nfc_open.NfcProtocolError, match="PlainText"):
+            nfc_open._handshake(
+                sock, "vddk", "nbdmode", nfc_open.NFC_PROTOCOL_VERSION, 11
+            )
+
+
+class TestAioPrepareByVersion:
+    def test_res_pool_starts_at_esxi_7(self) -> None:
+        """ESXi 6.5 and 6.7 are not sent SET_RES_POOL. ESXi 7 and 8 are."""
+        disk = mock.Mock()
+        disk.aio_buffer_size = nfc_open.NFC_AIO_BUFFER_SIZE
+        disk.aio_buffer_count = nfc_open.NFC_AIO_BUFFER_COUNT
+        disk.nfc_version = 2
+        nfc_open._aio_prepare(disk)
+        older = [call.args[0] for call in disk._aio_roundtrip.call_args_list]
+        assert nfc_open.NFC_AIO_MSG_SET_RES_POOL not in older
+
+        disk._aio_roundtrip.reset_mock()
+        disk.nfc_version = 7
+        nfc_open._aio_prepare(disk)
+        newer = [call.args[0] for call in disk._aio_roundtrip.call_args_list]
+        assert newer == [
+            nfc_open.NFC_AIO_MSG_OPEN_SESSION,
+            nfc_open.NFC_AIO_MSG_SET_SOCK_OPTS,
+            nfc_open.NFC_AIO_MSG_SET_RES_POOL,
+        ]

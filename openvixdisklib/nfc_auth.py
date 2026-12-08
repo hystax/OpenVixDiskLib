@@ -293,15 +293,29 @@ def server_nfc_lib_version(
 ) -> int | None:
     """Return ``NfcGetServerNfcLibVersion`` for ``host``.
 
-    ESXi 8 answers 11. ESXi 7.0 answers 7. ESXi 6.7 answers 2.
-    ESXi 6.5 answers 0. ESXi 6.0 does not implement the method;
-    that is reported as 0 so the ESXi 8 ``PlainText`` handshake is
-    skipped. Values below 11 skip that handshake, which ESXi 6.7
-    and 6.0 close with ``SESSION_COMPLETE``. ESXi 6.0 then uses
-    synchronous fssrvr I/O because its session-params reply does
-    not advertise a version message.
-    ``None`` means the query failed for another reason; callers keep
-    the ESXi 8 NFC handshake in that case.
+    The returned value only selects the classic handshake. It does
+    not select fssrvr versus AIO, and it does not select connection
+    data or ``SET_RES_POOL``. Those follow the session-params flag
+    and the version the host answers on the wire.
+
+    Reported values:
+
+    * ESXi 8 answers 11 and is sent the type-43 ``PlainText``
+      handshake.
+    * ESXi 7.0 answers 7. ESXi 6.7 answers 2 when the call is made
+      on that host. ESXi 6.5 answers 0. All three are below 11, so
+      ``PlainText`` is skipped. Each host then negotiates its own
+      version (7, 2, and 0).
+    * ESXi 6.0 does not implement the method (``InvalidRequest``).
+      vCenter 7 answers ``NotSupported`` for an ESXi 6.7 host
+      instead of forwarding version 2. Both are reported as 0, which
+      also skips ``PlainText``. Sending it makes 6.0, 6.5, 6.7, and
+      7.0 close the session with classic type 4. ESXi 6.0 then uses
+      fssrvr because its session-params reply clears the version
+      flag. 6.5 and newer set the flag and continue with AIO.
+    * ESXi 8 does not take the ``NotSupported`` path: a successful
+      query returns 11. Any other query failure returns ``None``,
+      and callers still send the ESXi 8 handshake.
 
     Args:
         si: Authenticated ServiceInstance.
@@ -321,6 +335,16 @@ def server_nfc_lib_version(
             return 0
         LOG.warning("Could not read the server NFC library version: %s", exc)
         return None
+    except vmodl.fault.NotSupported:
+        # The host has no NfcGetServerNfcLibVersion (vCenter 7 says
+        # this for ESXi 6.7). ESXi 8 implements the method and returns
+        # 11, so this branch is not the ESXi 8 path. 0 skips PlainText
+        # only; the host's session-params reply still picks fssrvr or AIO.
+        LOG.info(
+            "Host does not support NfcGetServerNfcLibVersion; "
+            "using the pre-ESXi 8 NFC handshake"
+        )
+        return 0
     except Exception as exc:
         LOG.warning("Could not read the server NFC library version: %s", exc)
         return None

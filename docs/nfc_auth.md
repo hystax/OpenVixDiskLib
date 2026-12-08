@@ -169,6 +169,19 @@ WSDL names are prefixed with `Nfc`. The vmodl names (from
 `ha-nfc` on vCenter fails with `ManagedObjectNotFound`; `nfcService`
 is the correct vCenter object.
 
+vCenter 7.0 against ESXi 6.7 does not return the host's library
+version (2). It fails the call with `vmodl.fault.NotSupported`. That
+result is treated as version 0, so the client skips the ESXi 8 type-43
+`PlainText` handshake. Sending type 43 anyway makes ESXi 6.0, 6.5,
+6.7, and 7.0 answer classic type 4 (`SESSION_COMPLETE`) and the open
+fails before any sector is read. The library version does not choose
+the rest of the session: ESXi 8 still returns 11 and is sent type 43,
+ESXi 7 still returns 7 and negotiates connection data on the wire, and
+ESXi 6.7 still sets the session-params version flag and uses an AIO
+session after the skipped handshake. ESXi 6.0 leaves that flag clear
+and uses synchronous fssrvr I/O. A query failure other than
+`NotSupported` or a missing method still sends the ESXi 8 handshake.
+
 ## Stage 3: authd handshake (TCP 902)
 
 authd is the VMware Authentication Daemon. Plaintext banner from ESXi
